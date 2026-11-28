@@ -51,6 +51,90 @@ flowchart LR
 - **ML:** logistic regression in plain JavaScript, trained offline
 - **Delivery:** one Docker image serving the API, WebSocket and UI, with a GitHub Actions pipeline
 
+For a full walk-through, including the design decisions and an interview question bank, see
+[docs/PROJECT_GUIDE.md](docs/PROJECT_GUIDE.md).
+
+## How it works, end to end
+
+1. **Startup** (`backend/index.js` → `app.js`). `loadConfig()` checks every environment variable and
+   exits with a clear message if one is invalid. Then the service opens the DB-IP databases if they are
+   on disk, loads `ml/model.json` if it exists and passed its guardrail, and builds one `Intelligence`
+   object that owns all upstream data.
+2. **Polling** (`services/poll.js`). Each source runs as a loop in which the task itself returns how
+   long to wait before the next run. Radar returns 15 minutes, or at least 2 minutes after an error
+   (longer if Cloudflare sends `Retry-After`). The AbuseIPDB blacklist returns 6 hours. A task that
+   throws is logged and retried after a minute. It never crashes the process.
+3. **Radar refresh** (`services/cloudflareClient.js`). Ten requests run in parallel and settle
+   independently (`Promise.allSettled`), so one broken endpoint never blanks the others. The source
+   state becomes `ok`, `partial`, `stale` or `error` depending on how many succeeded. Every response is
+   validated against the published shape, and rows that don't match are dropped, never guessed at.
+4. **Blacklist refresh** (`services/threatFeed.js`). The next allowed call time is written to disk
+   *before* the call is made, so restarts and crashes can't use up the 5 free calls a day. Each IP is
+   located offline, scored by the classifier if one is active, and reduced to its `/24` or `/48`.
+   Only 1,000 masked points are published, with at most half of them flagged.
+5. **Spike detection** (`services/spikes.js`). After every Radar refresh, the layer 3 and layer 7
+   timeseries are merged into a 3-day rolling store (`seriesStore.js`) and scanned again. See
+   [Spike detection](#spike-detection).
+6. **Replay** (`services/eventGenerator.js`). Every 700 to 1,200 ms, one route is picked: first a
+   layer, then a route within that layer, weighted by its Radar share. The event is stored in a
+   1,000-event ring buffer, broadcast over the WebSocket and, if MongoDB is configured, saved without
+   waiting for the write. An event is a weighted sample of a trend, not one observed attack.
+7. **WebSocket** (`websocket/eventBroadcaster.js`). On connect, a client gets a `snapshot` (status,
+   spikes, vectors, targets, corridors, threats and the last 50 events). After that it gets `event`
+   messages from the replay and `state` messages whenever a source refreshes. The server checks the
+   Origin header, allows at most 500 clients and 20 per IP, rejects client messages over 1 KB, pings
+   every 30 s to clear out dead sockets, and terminates any client with more than 1 MB of unsent data.
+8. **Browser** (`frontend/src`). `useWebSocket` folds the messages into one state through a reducer
+   (`utils/feed.js`). If the connection drops, it reconnects with exponential backoff (1 s up to
+   30 s) plus jitter. `Dashboard.jsx` lays out the status tiles, the globe or flat map, the timeline
+   and the panels. `utils/globeScene.js` is the Three.js scene. It frees the geometry and material of
+   every arc and dot it removes, so a long-running wall display doesn't leak GPU memory.
+9. **Shutdown.** SIGINT or SIGTERM stops the replay and the pollers, closes every socket and the HTTP
+   server, and disconnects MongoDB. If that takes more than 10 seconds, the process is forced to exit.
+
+### Message shapes
+
+```jsonc
+// WS {"type":"event","data":...}  (also GET /events, GET /export)
+{ "id": "uuid", "ts": "ISO time", "source": "radar|demo", "layer": "l3|l7", "share": 4.2,
+  "src_country": "US", "src_name": "United States", "src_lat": 39.8, "src_lon": -98.6,
+  "dst_country": "DE", "dst_name": "Germany", "dst_lat": 51.2, "dst_lon": 10.4 }
+// WS {"type":"snapshot"|"state","data":...}
+{ "status": {/* same as GET /health */}, "spikes": { "status": "normal", "active": [] },
+  "vectors": [], "trend": [], "sizes": { "duration": [], "bitrate": [] },
+  "targets": { "l3": [], "l7": [] }, "corridors": [], "threats": { "total": 0, "flagged": 0, "points": [] } }
+```
+
+A threat point is `{ network, country, lat, lon, precise, reportedAt, dosScore, flagged }`. It never
+contains a full IP address.
+
+### Project layout
+
+| Path | What it holds |
+|---|---|
+| `backend/index.js`, `app.js` | Process entry, Express app, wiring, graceful shutdown |
+| `backend/config/` | Environment validation (`index.js`), optional MongoDB connection with retry (`database.js`) |
+| `backend/services/cloudflareClient.js` | Radar requests and strict response parsers |
+| `backend/services/abuseIPDB.js` | Blacklist download and `/check` labels |
+| `backend/services/threatFeed.js` | Quota-safe blacklist schedule on disk, masking, 1,000-point cap |
+| `backend/services/intelligence.js` | Owns upstream state, source health, lookup, explanations, snapshot |
+| `backend/services/spikes.js`, `seriesStore.js` | Robust z-score spike detection and its 3-day history |
+| `backend/services/eventGenerator.js`, `eventStore.js` | Weighted route replay and the 1,000-event ring buffer |
+| `backend/services/alerts.js` | Spike webhook with dedupe, a 30-minute cooldown, a retry and state on disk |
+| `backend/services/geoIP.js`, `ip.js`, `countries.js` | Offline DB-IP lookup, `/24` and `/48` networks, reserved ranges, client IP behind proxies |
+| `backend/services/metrics.js`, `fetchJson.js`, `poll.js` | Prometheus text, a fetch wrapper that never leaks secrets, self-scheduling loops |
+| `backend/ml/` | IP classifier: features, logistic regression, metrics, dataset collection |
+| `backend/routes/events.js`, `websocket/eventBroadcaster.js` | REST API, CSV export, WebSocket server |
+| `backend/models/` | Mongoose schemas: events (3-day TTL) and series points |
+| `backend/scripts/` | `collect`, `train`, `updateGeo`, `simulateSpikes`, `alertTest` |
+| `frontend/src/pages/Dashboard.jsx` | The main screen |
+| `frontend/src/components/` | Globe, flat map, timeline, panels, cards, filters, header, status tiles |
+| `frontend/src/hooks/` | WebSocket feed, filters, persisted settings, media queries, motion preference |
+| `frontend/src/utils/` | Three.js scene, feed reducer, severity, geo maths, filters, bulletin text |
+| `frontend/src/tour/` | The `/tour` explainer: scenes, content, 2D fallback |
+| `frontend/e2e/` | Playwright end-to-end and axe accessibility tests |
+| `ml/` | Python flow detector on CIC-DDoS2019 (in progress, see [below](#flow-detector-in-progress)) |
+
 ## Using the dashboard
 
 - **Status tiles:** threat status (an icon and a word: Normal, Elevated, Spike or No data), the top origin
@@ -285,6 +369,40 @@ so a 2,000-label dataset takes 2 to 3 days of runs.
 No trained model or accuracy figure ships with this repository. Run the steps above and quote the
 numbers you get. Scores rank IPs and are not calibrated probabilities. Labels are crowd-sourced
 reports, so a missing DDoS report does not prove an IP is innocent.
+
+The last training run at the time of writing (2026-11-27, about 950 labels) reached an average
+precision of 0.387 against a positive rate of 0.336 (1.15×), so the guardrail refused to save the
+model. A daily job keeps collecting labels. If the model never reaches 1.2× at 2,000 to 3,000 labels,
+that will be reported here as a result: the free metadata isn't enough to predict DDoS reports.
+
+## Flow detector (in progress)
+
+A second, separate model is being built in `ml/` (Python). It classifies individual network flows
+from the [CIC-DDoS2019](https://www.unb.ca/cic/datasets/ddos-2019.html) dataset as benign or attack, and
+by attack type, and it is compared head to head with a rule-based baseline. The full plan and the
+reasons behind it are in [docs/ML_PLAN.md](docs/ML_PLAN.md).
+
+- **Done:** a loader that streams the CSVs from their zips; cleaning (column names, repeated and
+  label-leaking columns, `inf` and NaN); seeded sampling for each file and label; a label report for
+  each capture day; unit tests. See [ml/DATA_NOTES.md](ml/DATA_NOTES.md).
+- **Not done yet:** training, evaluation, ONNX export, live replay and the "Model vs Rules" panel.
+  The dataset requires registration, and it hasn't been run on the real files yet. **No flow
+  detector result exists yet,** and none will be quoted until `ml/results/metrics.json` exists.
+- **The key method choice:** train on one capture day and test on the other, never a random row split,
+  because near-duplicate flows make random splits score close to 100%.
+
+## Limitations
+
+- An arc is a weighted sample of Radar's 24-hour trend, not a single observed attack, and the
+  replay pace (about one a second) is chosen for display.
+- Layer 3 origins are the Cloudflare data-centre country that received the traffic. Layer 3 has no
+  target pairs, so those are separate lists.
+- The AbuseIPDB dots are reported IPs of any abuse type, located approximately. They are never joined
+  to Radar routes.
+- The IP classifier isn't trained yet (see above). The spike thresholds were tuned on simulated
+  series, not on labelled real attacks.
+- It runs as one process: the event buffer, rate limits and quota schedule live in memory and on
+  local disk, so it can't be scaled horizontally as it is.
 
 ## API
 
