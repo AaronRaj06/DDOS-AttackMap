@@ -50,3 +50,11 @@ frontend/playwright-report/
 # Local tooling
 .claude/
 .impeccable/
+
+# /brag launch-video output
+brag-output*/
+
+# CIC-DDoS2019 raw and interim data (registration-gated, tens of GB) and the Python env
+ml/data/
+ml/.venv/
+__pycache__/
